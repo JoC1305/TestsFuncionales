@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "dgSpecHash": "yemJh/65FA0=",
+  "success": true,
+  "projectFilePath": "C:\\Users\\ASUS I7\\Desktop\\TestingFuncional\\Api\\Api.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\ASUS I7\\.nuget\\packages\\microsoft.aspnetcore.openapi\\10.0.5\\microsoft.aspnetcore.openapi.10.0.5.nupkg.sha512",
+    "C:\\Users\\ASUS I7\\.nuget\\packages\\microsoft.openapi\\2.0.0\\microsoft.openapi.2.0.0.nupkg.sha512"
+  ],
+  "logs": []
+}
