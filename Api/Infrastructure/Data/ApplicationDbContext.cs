@@ -6,9 +6,8 @@ namespace Api.Infrastructure.Data;
 
 public class ApplicationDbContext : DbContext
 {
-    public ApplicationDbContext(DbContextOptions<ApplicationDbContext> options) : base(options)
-    {
-    }
+    public ApplicationDbContext(DbContextOptions<ApplicationDbContext> options)
+        : base(options) { }
 
     public DbSet<Usuario> Usuarios => Set<Usuario>();
 
@@ -24,11 +23,9 @@ public class ApplicationDbContext : DbContext
             entity.Property(e => e.Apellido).IsRequired().HasMaxLength(100);
 
             // Mapeo del Objeto de Valor 'Email' (Vogen) usando Value Converter
-            entity.Property(e => e.Email)
-                .HasConversion(
-                    email => email.Value,
-                    value => Email.From(value)
-                )
+            entity
+                .Property(e => e.Email)
+                .HasConversion(email => email.Value, value => Email.From(value))
                 .HasColumnName("Email")
                 .IsRequired()
                 .HasMaxLength(255);

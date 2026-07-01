@@ -1,19 +1,20 @@
 # Guía de Implementación: Clean Architecture + Vertical Slices (Proyecto API Único)
 
-Esta guía describe cómo estructurar un proyecto de ASP.NET Core API utilizando un enfoque híbrido de **Clean Architecture** y **Vertical Slice Architecture (CQRS)** en un **único proyecto**. 
+Esta guía describe cómo estructurar un proyecto de ASP.NET Core API utilizando un enfoque híbrido de **Clean Architecture** y **Vertical Slice Architecture** en un **único proyecto**, donde cada caso de uso (feature) accede directamente a la base de datos a través de EF Core.
 
-Al utilizar un solo proyecto en lugar de múltiples bibliotecas de clases (Domain, Application, Infrastructure, WebApi), simplificamos el desarrollo, reducimos el acoplamiento innecesario de proyectos y facilitamos el mantenimiento de características (features) individuales.
+Al utilizar un solo proyecto en lugar de múltiples bibliotecas de clases (Domain, Application, Infrastructure, WebApi), simplificamos el desarrollo, reducimos el acoplamiento innecesario de proyectos y facilitamos el mantenimiento de características (features) individuales sin capas mediadoras artificiales.
 
 ---
 
 ## 1. Concepto y Flujo de Dependencias
 
-Aunque todo reside en un solo proyecto de API, seguimos manteniendo la **Regla de Dependencia de Clean Architecture** mediante la separación lógica en carpetas. Las dependencias fluyen hacia adentro (el Dominio no depende de nada, la Aplicación solo del Dominio, y la Infraestructura/API dependen de la Aplicación y el Dominio).
+Aunque todo reside en un solo proyecto de API, seguimos manteniendo la **Regla de Dependencia de Clean Architecture** mediante la separación lógica en carpetas. Las dependencias fluyen hacia adentro (el Dominio no depende de nada, y las Features/Infraestructura consumen el Dominio y el DbContext directamente en el controlador de la slice).
 
 ```mermaid
 graph TD
-    subgraph API / Endpoints [Capa de Presentación / API]
-        Endpoints[Minimal APIs / Controllers]
+    subgraph API / Features [Vertical Slices / Controladores]
+        Controllers[API Controllers]
+        Validators[FluentValidation]
     end
 
     subgraph Infrastructure [Capa de Infraestructura]
@@ -21,22 +22,17 @@ graph TD
         ExtServices[Servicios Externos]
     end
 
-    subgraph Application [Capa de Aplicación - Vertical Slices]
-        CQRS[Commands, Queries & Handlers]
-        Validators[FluentValidation]
-    end
-
     subgraph Domain [Capa de Dominio]
         Entities[Entidades]
-        VO[Objetos de Valor]
+        VO[Objetos de Valor Vogen]
         Exceptions[Excepciones de Dominio]
     end
 
-    Endpoints --> CQRS
-    CQRS --> Entities
-    CQRS --> VO
+    Controllers --> Db
+    Controllers --> Entities
+    Controllers --> VO
     Db --> Entities
-    Infrastructure --> Application
+    Db --> VO
 ```
 
 ---
@@ -53,10 +49,10 @@ Api/
 │   ├── ValueObjects/              # Objetos de valor con Vogen (ej. Price, Email)
 │   └── Exceptions/                # Excepciones específicas del dominio
 │
-├── Features/                      # Aplicación dividida en Vertical Slices (CQRS)
+├── Features/                      # Aplicación dividida en Vertical Slices
 │   └── Products/                  # Agrupación por Feature / Dominio
 │       ├── CreateProduct/         # Requerimiento: Crear un Producto (Slice)
-│       │   ├── CreateProduct.cs   # Co-localización: Command, Handler, Request/Response, Endpoint
+│       │   ├── CreateProduct.cs   # Co-localización: Request, Validator, Controller (Acceso directo a DbContext)
 │       │   └── CreateProductValidator.cs
 │       └── GetProduct/            # Requerimiento: Obtener un Producto (Slice)
 │           └── GetProduct.cs
@@ -72,9 +68,10 @@ Api/
 ```
 
 > [!TIP]
-> **Co-localización en Vertical Slices:** En lugar de separar el `Command`, `Handler` y `Dto` en diferentes carpetas del proyecto, colócalos en el mismo archivo (o la misma carpeta) correspondiente a la feature. Esto minimiza el tener que navegar por múltiples carpetas para realizar cambios en una sola funcionalidad.
+> **Co-localización en Vertical Slices:** En lugar de separar el `Request`, `Validator` y `Controller` en diferentes carpetas, colócalos en el mismo archivo correspondiente a la feature. Esto minimiza el tener que navegar por múltiples carpetas para realizar cambios en una sola funcionalidad.
 
 ---
+
 
 ## 3. Ejemplos de Código por Capa
 
@@ -185,39 +182,60 @@ public class Product : Entity
 
 ---
 
-### B. Capa de Aplicación: CQRS + Vertical Slice (`Features/Products`)
+### B. Capa de Aplicación / Features: Vertical Slice (`Features/Products`)
 
-En esta capa implementamos las slices verticales. Usaremos `MediatR` para implementar el patrón Mediator.
+En esta capa implementamos las slices verticales de negocio. El controlador API en el slice interactúa directamente con la base de datos a través del `DbContext`.
 
 #### Feature Slice: Crear Producto (`Features/Products/CreateProduct/CreateProduct.cs`)
-Colocamos el Command, Handler, Endpoint y Dtos en el mismo archivo para simplificar la cohesión.
+Colocamos el Request, el Validador, el Controlador API y los Dtos en el mismo archivo para simplificar la cohesión.
 
 ```csharp
 using Api.Domain.Entities;
 using Api.Domain.ValueObjects;
 using Api.Infrastructure.Data;
 using FluentValidation;
-using MediatR;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Api.Features.Products.CreateProduct;
 
-// 1. El Command (Input)
-public record CreateProductCommand(string Name, string Description, decimal PriceAmount, string Currency) 
-    : IRequest<Guid>;
+// 1. El DTO de Entrada (Request)
+public record CreateProductRequest(string Name, string Description, decimal PriceAmount, string Currency);
 
-// 2. El Handler (Lógica de Aplicación)
-public class CreateProductCommandHandler : IRequestHandler<CreateProductCommand, Guid>
+// 2. El Validador del Request
+public class CreateProductValidator : AbstractValidator<CreateProductRequest>
+{
+    public CreateProductValidator()
+    {
+        RuleFor(x => x.Name).NotEmpty().MaximumLength(100);
+        RuleFor(x => x.Description).MaximumLength(500);
+        RuleFor(x => x.PriceAmount).GreaterThan(0);
+        RuleFor(x => x.Currency).NotEmpty().Length(3);
+    }
+}
+
+// 3. El Controlador API (Co-localizado con acceso directo a DbContext)
+[ApiController]
+[Route("api/products")]
+public class CreateProductController : ControllerBase
 {
     private readonly ApplicationDbContext _context;
+    private readonly IValidator<CreateProductRequest> _validator;
 
-    public CreateProductCommandHandler(ApplicationDbContext context)
+    public CreateProductController(ApplicationDbContext context, IValidator<CreateProductRequest> validator)
     {
         _context = context;
+        _validator = validator;
     }
 
-    public async Task<Guid> Handle(CreateProductCommand request, CancellationToken cancellationToken)
+    [HttpPost]
+    public async Task<IActionResult> Create([FromBody] CreateProductRequest request, CancellationToken cancellationToken)
     {
+        var validationResult = await _validator.ValidateAsync(request, cancellationToken);
+        if (!validationResult.IsValid)
+        {
+            return BadRequest(validationResult.ToDictionary());
+        }
+
         var price = Money.Create(request.PriceAmount, request.Currency);
         
         var product = new Product(
@@ -230,44 +248,7 @@ public class CreateProductCommandHandler : IRequestHandler<CreateProductCommand,
         _context.Products.Add(product);
         await _context.SaveChangesAsync(cancellationToken);
 
-        return product.Id;
-    }
-}
-
-// 3. El Endpoint (API)
-public static class CreateProductEndpoint
-{
-    public static void MapCreateProduct(this IEndpointRouteBuilder app)
-    {
-        app.MapPost("/api/products", async (
-            [FromBody] CreateProductCommand command, 
-            ISender sender) =>
-        {
-            var productId = await sender.Send(command);
-            return Results.Created($"/api/products/{productId}", productId);
-        })
-        .WithName("CreateProduct")
-        .WithTags("Products");
-    }
-}
-```
-
-#### Validador de la Feature (`Features/Products/CreateProduct/CreateProductValidator.cs`)
-Validamos la entrada utilizando `FluentValidation`.
-
-```csharp
-using FluentValidation;
-
-namespace Api.Features.Products.CreateProduct;
-
-public class CreateProductValidator : AbstractValidator<CreateProductCommand>
-{
-    public CreateProductValidator()
-    {
-        RuleFor(x => x.Name).NotEmpty().MaximumLength(100);
-        RuleFor(x => x.Description).MaximumLength(500);
-        RuleFor(x => x.PriceAmount).GreaterThan(0);
-        RuleFor(x => x.Currency).NotEmpty().Length(3);
+        return Created($"/api/products/{product.Id}", product.Id);
     }
 }
 ```
@@ -362,11 +343,9 @@ public static class DbInitializer
 
 ### D. Punto de Entrada (Program.cs)
 
-Configuramos la inyección de dependencias para MediatR, FluentValidation, DbContext de Aspire, inicializamos el sembrador de base de datos al inicio de la aplicación y registramos los endpoints.
+Configuramos la inyección de dependencias para FluentValidation y el DbContext de Aspire, inicializamos el sembrador de base de datos al inicio de la aplicación y registramos los controladores.
 
 ```csharp
-using Api.Features.Usuarios.CreateUsuario;
-using Api.Features.Usuarios.GetUsuarios;
 using Api.Infrastructure.Data;
 using FluentValidation;
 
@@ -375,11 +354,7 @@ var builder = WebApplication.CreateBuilder(args);
 // 1. Integración de Aspire para DbContext SQL Server
 builder.AddSqlServerDbContext<ApplicationDbContext>("bd");
 
-// 2. Registrar MediatR
-builder.Services.AddMediatR(cfg => 
-    cfg.RegisterServicesFromAssembly(typeof(Program).Assembly));
-
-// 3. Registrar FluentValidation
+// 2. Registrar FluentValidation
 builder.Services.AddValidatorsFromAssembly(typeof(Program).Assembly);
 
 builder.Services.AddControllers();
@@ -388,7 +363,7 @@ builder.Services.AddOpenApi();
 
 var app = builder.Build();
 
-// 4. Inicializar base de datos y correr seeds
+// 3. Inicializar base de datos y correr seeds
 using (var scope = app.Services.CreateScope())
 {
     var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -403,10 +378,7 @@ if (app.Environment.IsDevelopment())
 app.UseHttpsRedirection();
 app.UseAuthorization();
 
-// 5. Mapear Endpoints de los Vertical Slices de Usuario
-app.MapCreateUsuario();
-app.MapGetUsuarios();
-
+// 4. Mapear Controladores del API
 app.MapControllers();
 
 app.Run();
@@ -420,9 +392,6 @@ Para implementar este diseño, se deben añadir los siguientes paquetes a tu arc
 
 ```xml
 <ItemGroup>
-  <!-- CQRS & Mediator -->
-  <PackageReference Include="MediatR" Version="14.1.0" />
-  
   <!-- Validación -->
   <PackageReference Include="FluentValidation" Version="12.1.1" />
   <PackageReference Include="FluentValidation.DependencyInjectionExtensions" Version="12.1.1" />
@@ -445,7 +414,7 @@ Para implementar este diseño, se deben añadir los siguientes paquetes a tu arc
 
 ## 5. Ventajas de este enfoque
 
-1. **Baja fricción cognitiva:** Todo el flujo de un caso de uso (desde el endpoint HTTP hasta la base de datos) está localizado en una sola Feature Folder, facilitando su comprensión.
+1. **Baja fricción cognitiva:** Todo el flujo de un caso de uso (desde la petición HTTP hasta la base de datos) está localizado en una sola Feature Folder, facilitando su comprensión.
 2. **Sin sobre-ingeniería de proyectos:** Al no tener múltiples proyectos de biblioteca de clases (.csproj), no pierdes tiempo con referencias circulares y configuraciones complejas de MSBuild.
 3. **Escalabilidad horizontal:** Si el equipo crece, diferentes desarrolladores pueden trabajar en diferentes carpetas de características sin colisiones de código ni conflictos en archivos de proyecto (.sln / .csproj).
 4. **Cumplimiento de Clean Architecture:** El dominio permanece aislado de dependencias de bases de datos o frameworks.
@@ -462,16 +431,19 @@ Se ha implementado el modelo de dominio para el recurso **Usuario**, cumpliendo 
 2. **Objeto de Valor Email (Vogen)** ([Email.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Domain/ValueObjects/Email.cs)): Encapsula la lógica de validación de formato de correo electrónico utilizando generadores de código fuente (**Vogen**). Esto elimina la necesidad de escribir y mantener lógica manual de comparación por valor.
 3. **Entidad Usuario** ([Usuario.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Domain/Entities/Usuario.cs)): Representa al usuario del sistema con propiedades `Nombre`, `Apellido` y `Email`, heredando la identidad y la auditoría de la clase base [Entity](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Domain/Common/Entity.cs).
 
-### B. Infraestructura y Endpoints (Aspire & Bogus Seeding)
+### B. Infraestructura y Controladores (Aspire & Bogus Seeding)
 
-Se ha configurado la infraestructura de datos del proyecto API única utilizando la orquestación distribuida de **Aspire 13+** y generando registros iniciales realistas con **Bogus**.
+Se ha configurado la infraestructura de datos y la capa de exposición del proyecto API única utilizando la orquestación distribuida de **Aspire 13+** y controladores API co-localizados dentro de las Vertical Slices con acceso directo a la base de datos.
 
 1. **Persistencia SQL Server** ([ApplicationDbContext.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Infrastructure/Data/ApplicationDbContext.cs)): Se mapeó la tabla de `Usuarios` y se configuró un convertidor de tipos personalizado para almacenar la propiedad `Email` (objeto de valor Vogen) directamente como `nvarchar` en la base de datos.
 2. **Semillero de Base de Datos** ([DbInitializer.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Infrastructure/Data/DbInitializer.cs)): Genera 20 registros iniciales realistas de usuarios mediante `Bogus` al arrancar el contenedor SQL Server de Aspire.
-3. **Punto de Entrada e Integración de Aspire** ([Program.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Program.cs)): Configura el contenedor DbContext automáticamente bajo la referencia de conexión `"bd"` provista por el host de Aspire.
-4. **Endpoints de Características (Vertical Slices)**:
-   - **Crear Usuario** ([CreateUsuario.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Features/Usuarios/CreateUsuario/CreateUsuario.cs)): Endpoint `POST /api/usuarios` que recibe un command, lo valida con `FluentValidation` y persiste el nuevo usuario.
-   - **Obtener Usuarios** ([GetUsuarios.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Features/Usuarios/GetUsuarios/GetUsuarios.cs)): Endpoint `GET /api/usuarios` que retorna el listado de usuarios sembrados o registrados.
+3. **Punto de Entrada e Integración de Aspire** ([Program.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Program.cs)): Configura el DbContext automáticamente bajo la referencia de conexión `"bd"` de Aspire y mapea los controladores.
+4. **Controladores de Características (Vertical Slices)**:
+   - **Crear Usuario** ([CreateUsuario.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Features/Usuarios/CreateUsuario/CreateUsuario.cs)): Expone el controlador `CreateUsuarioController` con la ruta `POST /api/usuarios`. Recibe un DTO de request, lo valida con `FluentValidation` y crea e inserta el usuario directamente en el `ApplicationDbContext`.
+   - **Obtener Usuarios Paginados** ([GetUsuarios.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Features/Usuarios/GetUsuarios/GetUsuarios.cs)): Expone el controlador `GetUsuariosController` con la ruta `GET /api/usuarios`. Acepta parámetros de paginación (`PageIndex` y `PageSize`) que son validados a través de `FluentValidation` para asegurar índices correctos, realizando la consulta directamente en el `ApplicationDbContext` y retornando una estructura paginada.
+
+
+
 
 
 

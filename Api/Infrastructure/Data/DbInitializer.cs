@@ -18,13 +18,12 @@ public static class DbInitializer
         }
 
         // Bogus para generación de datos
-        var faker = new Faker<Usuario>("es")
-            .CustomInstantiator(f => new Usuario(
-                Guid.NewGuid(),
-                f.Name.FirstName(),
-                f.Name.LastName(),
-                Email.From(f.Internet.Email(f.Name.FirstName(), f.Name.LastName()))
-            ));
+        var faker = new Faker<Usuario>("es").CustomInstantiator(f => new Usuario(
+            Guid.NewGuid(),
+            f.Name.FirstName(),
+            f.Name.LastName(),
+            Email.From(f.Internet.Email(f.Name.FirstName(), f.Name.LastName()))
+        ));
 
         var usuarios = faker.Generate(20);
 
