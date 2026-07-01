@@ -14,6 +14,7 @@
         "outputPath": "C:\\Users\\ASUS I7\\Desktop\\TestingFuncional\\Api\\obj\\",
         "projectStyle": "PackageReference",
         "configFilePaths": [
+          "C:\\Users\\ASUS I7\\Desktop\\TestingFuncional\\NuGet.Config",
           "C:\\Users\\ASUS I7\\AppData\\Roaming\\NuGet\\NuGet.Config"
         ],
         "originalTargetFrameworks": [
@@ -44,9 +45,29 @@
         "net10.0": {
           "targetAlias": "net10.0",
           "dependencies": {
+            "Aspire.Microsoft.EntityFrameworkCore.SqlServer": {
+              "target": "Package",
+              "version": "[13.4.6, )"
+            },
+            "Bogus": {
+              "target": "Package",
+              "version": "[35.6.5, )"
+            },
+            "FluentValidation.DependencyInjectionExtensions": {
+              "target": "Package",
+              "version": "[12.1.1, )"
+            },
+            "MediatR": {
+              "target": "Package",
+              "version": "[14.1.0, )"
+            },
             "Microsoft.AspNetCore.OpenApi": {
               "target": "Package",
               "version": "[10.0.5, )"
+            },
+            "Vogen": {
+              "target": "Package",
+              "version": "[8.0.5, )"
             }
           },
           "imports": [
