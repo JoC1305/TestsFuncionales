@@ -184,25 +184,26 @@ public class Product : Entity
 
 ### B. Capa de Aplicación / Features: Vertical Slice (`Features/Products`)
 
-En esta capa implementamos las slices verticales de negocio. El controlador API en el slice interactúa directamente con la base de datos a través del `DbContext`.
+En esta capa implementamos las slices verticales de negocio utilizando **MediatR** para desacoplar el protocolo de comunicación HTTP de las reglas de aplicación. Esto permite invocar los casos de uso tanto desde controladores API como directamente desde pruebas funcionales a través del pipeline.
 
 #### Feature Slice: Crear Producto (`Features/Products/CreateProduct/CreateProduct.cs`)
-Colocamos el Request, el Validador, el Controlador API y los Dtos en el mismo archivo para simplificar la cohesión.
+Colocamos el Command, el Validador, el Handler y el Controlador en el mismo archivo para máxima cohesión y facilidad de mantenimiento.
 
 ```csharp
 using Api.Domain.Entities;
 using Api.Domain.ValueObjects;
 using Api.Infrastructure.Data;
 using FluentValidation;
+using MediatR;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Api.Features.Products.CreateProduct;
 
-// 1. El DTO de Entrada (Request)
-public record CreateProductRequest(string Name, string Description, decimal PriceAmount, string Currency);
+// 1. El Command (Input de la slice, implementa IRequest)
+public record CreateProductCommand(string Name, string Description, decimal PriceAmount, string Currency) : IRequest<Guid>;
 
-// 2. El Validador del Request
-public class CreateProductValidator : AbstractValidator<CreateProductRequest>
+// 2. El Validador de la Feature (ejecutado por el ValidationBehavior en el pipeline)
+public class CreateProductValidator : AbstractValidator<CreateProductCommand>
 {
     public CreateProductValidator()
     {
@@ -213,42 +214,45 @@ public class CreateProductValidator : AbstractValidator<CreateProductRequest>
     }
 }
 
-// 3. El Controlador API (Co-localizado con acceso directo a DbContext)
-[ApiController]
-[Route("api/products")]
-public class CreateProductController : ControllerBase
+// 3. El Handler (Lógica de Aplicación)
+public class CreateProductCommandHandler : IRequestHandler<CreateProductCommand, Guid>
 {
     private readonly ApplicationDbContext _context;
-    private readonly IValidator<CreateProductRequest> _validator;
 
-    public CreateProductController(ApplicationDbContext context, IValidator<CreateProductRequest> validator)
+    public CreateProductCommandHandler(ApplicationDbContext context)
     {
         _context = context;
-        _validator = validator;
     }
 
-    [HttpPost]
-    public async Task<IActionResult> Create([FromBody] CreateProductRequest request, CancellationToken cancellationToken)
+    public async Task<Guid> Handle(CreateProductCommand request, CancellationToken cancellationToken)
     {
-        var validationResult = await _validator.ValidateAsync(request, cancellationToken);
-        if (!validationResult.IsValid)
-        {
-            return BadRequest(validationResult.ToDictionary());
-        }
-
         var price = Money.Create(request.PriceAmount, request.Currency);
-        
-        var product = new Product(
-            Guid.NewGuid(),
-            request.Name,
-            request.Description,
-            price
-        );
+        var product = new Product(Guid.NewGuid(), request.Name, request.Description, price);
 
         _context.Products.Add(product);
         await _context.SaveChangesAsync(cancellationToken);
 
-        return Created($"/api/products/{product.Id}", product.Id);
+        return product.Id;
+    }
+}
+
+// 4. El Controlador API (Delgado, delega directamente al ISender)
+[ApiController]
+[Route("api/products")]
+public class CreateProductController : ControllerBase
+{
+    private readonly ISender _sender;
+
+    public CreateProductController(ISender sender)
+    {
+        _sender = sender;
+    }
+
+    [HttpPost]
+    public async Task<IActionResult> Create([FromBody] CreateProductCommand command, CancellationToken cancellationToken)
+    {
+        var productId = await _sender.Send(command, cancellationToken);
+        return Created($"/api/products/{productId}", productId);
     }
 }
 ```
@@ -343,10 +347,12 @@ public static class DbInitializer
 
 ### D. Punto de Entrada (Program.cs)
 
-Configuramos la inyección de dependencias para FluentValidation y el DbContext de Aspire, inicializamos el sembrador de base de datos al inicio de la aplicación y registramos los controladores.
+Configuramos la inyección de dependencias para MediatR con un `ValidationBehavior` global, FluentValidation, el DbContext de Aspire, inicializamos el sembrador de base de datos y registramos el middleware global para manejo de excepciones.
 
 ```csharp
+using Api.Infrastructure.Behaviors;
 using Api.Infrastructure.Data;
+using Api.Infrastructure.Exceptions;
 using FluentValidation;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -354,8 +360,19 @@ var builder = WebApplication.CreateBuilder(args);
 // 1. Integración de Aspire para DbContext SQL Server
 builder.AddSqlServerDbContext<ApplicationDbContext>("bd");
 
-// 2. Registrar FluentValidation
+// 2. Registrar MediatR y el Pipeline Behavior de Validación
+builder.Services.AddMediatR(cfg =>
+{
+    cfg.RegisterServicesFromAssembly(typeof(Program).Assembly);
+    cfg.AddOpenBehavior(typeof(ValidationBehavior<,>));
+});
+
+// 3. Registrar FluentValidation
 builder.Services.AddValidatorsFromAssembly(typeof(Program).Assembly);
+
+// 4. Registrar Manejo Global de Excepciones
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
+builder.Services.AddProblemDetails();
 
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
@@ -363,7 +380,10 @@ builder.Services.AddOpenApi();
 
 var app = builder.Build();
 
-// 3. Inicializar base de datos y correr seeds
+// 5. Usar el Middleware de Manejo de Excepciones
+app.UseExceptionHandler();
+
+// 6. Inicializar base de datos y correr seeds
 using (var scope = app.Services.CreateScope())
 {
     var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -378,20 +398,23 @@ if (app.Environment.IsDevelopment())
 app.UseHttpsRedirection();
 app.UseAuthorization();
 
-// 4. Mapear Controladores del API
+// 7. Mapear Controladores del API
 app.MapControllers();
 
-app.Run();
-```
+Run();
 
----
+public partial class Program { }
+```
 
 ## 4. Paquetes NuGet Recomendados
 
-Para implementar este diseño, se deben añadir los siguientes paquetes a tu archivo `Api.csproj`:
+### A. Para el proyecto principal `Api.csproj`:
 
 ```xml
 <ItemGroup>
+  <!-- CQRS & Mediator -->
+  <PackageReference Include="MediatR" Version="14.1.0" />
+  
   <!-- Validación -->
   <PackageReference Include="FluentValidation" Version="12.1.1" />
   <PackageReference Include="FluentValidation.DependencyInjectionExtensions" Version="12.1.1" />
@@ -403,10 +426,30 @@ Para implementar este diseño, se deben añadir los siguientes paquetes a tu arc
   <PackageReference Include="Bogus" Version="35.6.5" />
   
   <!-- Integración .NET Aspire 13+ con Sql Server -->
-  <PackageReference Include="Aspire.Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.0-preview.1.25122.5" />
+  <PackageReference Include="Aspire.Microsoft.EntityFrameworkCore.SqlServer" Version="13.4.6" />
   
   <!-- OpenAPI / Swagger -->
   <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.5" />
+</ItemGroup>
+```
+
+### B. Para el proyecto de pruebas `Api.Tests.csproj`:
+
+```xml
+<ItemGroup>
+  <!-- Orquestación de pruebas en Aspire -->
+  <PackageReference Include="Aspire.Hosting.Testing" Version="13.4.6" />
+  
+  <!-- Framework de pruebas NUnit -->
+  <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
+  <PackageReference Include="NUnit" Version="4.3.2" />
+  <PackageReference Include="NUnit3TestAdapter" Version="5.0.0" />
+  <PackageReference Include="NUnit.Analyzers" Version="4.6.0" />
+  
+  <!-- Re-establecimiento de base de datos -->
+  <PackageReference Include="Respawn" Version="7.0.0" />
+  <PackageReference Include="Microsoft.Data.SqlClient" Version="7.0.2" />
+  <PackageReference Include="System.Net.Http.Json" Version="10.0.0" />
 </ItemGroup>
 ```
 
@@ -414,9 +457,9 @@ Para implementar este diseño, se deben añadir los siguientes paquetes a tu arc
 
 ## 5. Ventajas de este enfoque
 
-1. **Baja fricción cognitiva:** Todo el flujo de un caso de uso (desde la petición HTTP hasta la base de datos) está localizado en una sola Feature Folder, facilitando su comprensión.
-2. **Sin sobre-ingeniería de proyectos:** Al no tener múltiples proyectos de biblioteca de clases (.csproj), no pierdes tiempo con referencias circulares y configuraciones complejas de MSBuild.
-3. **Escalabilidad horizontal:** Si el equipo crece, diferentes desarrolladores pueden trabajar en diferentes carpetas de características sin colisiones de código ni conflictos en archivos de proyecto (.sln / .csproj).
+1. **Baja fricción cognitiva:** Todo el flujo de un caso de uso está localizado en una sola Feature Folder, facilitando su comprensión.
+2. **Sin sobre-ingeniería de proyectos:** Al no tener múltiples proyectos de biblioteca de clases (.csproj), no pierdes tiempo con referencias circulares y configuraciones de MSBuild.
+3. **Escalabilidad horizontal:** Diferentes desarrolladores pueden trabajar en diferentes carpetas de características sin colisiones de código ni conflictos en archivos de proyecto.
 4. **Cumplimiento de Clean Architecture:** El dominio permanece aislado de dependencias de bases de datos o frameworks.
 
 ---
@@ -431,16 +474,34 @@ Se ha implementado el modelo de dominio para el recurso **Usuario**, cumpliendo 
 2. **Objeto de Valor Email (Vogen)** ([Email.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Domain/ValueObjects/Email.cs)): Encapsula la lógica de validación de formato de correo electrónico utilizando generadores de código fuente (**Vogen**). Esto elimina la necesidad de escribir y mantener lógica manual de comparación por valor.
 3. **Entidad Usuario** ([Usuario.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Domain/Entities/Usuario.cs)): Representa al usuario del sistema con propiedades `Nombre`, `Apellido` y `Email`, heredando la identidad y la auditoría de la clase base [Entity](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Domain/Common/Entity.cs).
 
-### B. Infraestructura y Controladores (Aspire & Bogus Seeding)
+### B. Infraestructura y Exposición (Aspire & MediatR Pipeline)
 
-Se ha configurado la infraestructura de datos y la capa de exposición del proyecto API única utilizando la orquestación distribuida de **Aspire 13+** y controladores API co-localizados dentro de las Vertical Slices con acceso directo a la base de datos.
+Se ha configurado la infraestructura de datos y la capa de exposición del proyecto API única utilizando la orquestación distribuida de **Aspire 13+** y la mediación de peticiones con **MediatR**.
 
 1. **Persistencia SQL Server** ([ApplicationDbContext.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Infrastructure/Data/ApplicationDbContext.cs)): Se mapeó la tabla de `Usuarios` y se configuró un convertidor de tipos personalizado para almacenar la propiedad `Email` (objeto de valor Vogen) directamente como `nvarchar` en la base de datos.
 2. **Semillero de Base de Datos** ([DbInitializer.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Infrastructure/Data/DbInitializer.cs)): Genera 20 registros iniciales realistas de usuarios mediante `Bogus` al arrancar el contenedor SQL Server de Aspire.
-3. **Punto de Entrada e Integración de Aspire** ([Program.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Program.cs)): Configura el DbContext automáticamente bajo la referencia de conexión `"bd"` de Aspire y mapea los controladores.
-4. **Controladores de Características (Vertical Slices)**:
-   - **Crear Usuario** ([CreateUsuario.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Features/Usuarios/CreateUsuario/CreateUsuario.cs)): Expone el controlador `CreateUsuarioController` con la ruta `POST /api/usuarios`. Recibe un DTO de request, lo valida con `FluentValidation` y crea e inserta el usuario directamente en el `ApplicationDbContext`.
-   - **Obtener Usuarios Paginados** ([GetUsuarios.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Features/Usuarios/GetUsuarios/GetUsuarios.cs)): Expone el controlador `GetUsuariosController` con la ruta `GET /api/usuarios`. Acepta parámetros de paginación (`PageIndex` y `PageSize`) que son validados a través de `FluentValidation` para asegurar índices correctos, realizando la consulta directamente en el `ApplicationDbContext` y retornando una estructura paginada.
+3. **Manejo de Validación y Excepciones** ([ValidationBehavior.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Infrastructure/Behaviors/ValidationBehavior.cs) y [GlobalExceptionHandler.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Infrastructure/Exceptions/GlobalExceptionHandler.cs)): Automatiza la validación FluentValidation en el pipeline de MediatR y captura centralizadamente los errores de validación para responder con un código HTTP `400 Bad Request` en formato RFC 7807 (Problem Details).
+4. **Características Vertical Slices**:
+   - **Crear Usuario** ([CreateUsuario.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Features/Usuarios/CreateUsuario/CreateUsuario.cs)): Command, Validator, Handler y Controlador API. El controlador expone `POST /api/usuarios` y delega a MediatR.
+   - **Obtener Usuarios Paginados** ([GetUsuarios.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api/Features/Usuarios/GetUsuarios/GetUsuarios.cs)): Query, Validator, Handler y Controlador API. El controlador expone `GET /api/usuarios` y delega a MediatR con soporte de paginación.
+
+---
+
+## 7. Pruebas de Integración y Funcionales (`Api.Tests`)
+
+Se ha estructurado un proyecto de pruebas bajo **NUnit** y orquestado con **Aspire.Hosting.Testing** para lograr un ambiente de pruebas aislado y de alta fidelidad:
+
+1. **Inicialización Única de Infraestructura** ([TestInitializer.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api.Tests/TestInitializer.cs)): Levanta una única vez el AppHost de Aspire para arrancar la base de datos SQL Server en Docker, obtiene su cadena de conexión dinámica y prepara la base de datos con `EnsureCreatedAsync()`.
+2. **Re-establecimiento Eficiente con Respawn** ([IntegrationTestBase.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api.Tests/IntegrationTestBase.cs)): Llama a `respawner.ResetAsync()` antes de cada prueba individual para borrar los datos de todas las tablas de forma extremadamente veloz, manteniendo el esquema de base de datos intacto.
+3. **Pruebas a Nivel de Pipeline (MediatR)**:
+   - Permiten invocar `ISender.Send(command/query)` directamente en un ServiceProvider local de pruebas.
+   - Permiten validar las validaciones de negocio, la lógica de los handlers, y los side-effects en la base de datos sin levantar HTTP, acelerando la retroalimentación.
+4. **Pruebas de Caja Negra a Nivel de HTTP (MVC Testing / Aspire HttpClient)**:
+   - Utilizan `appHost.CreateHttpClient("api")` para realizar llamadas HTTP reales al servidor API en ejecución.
+   - Permiten probar serialización, códigos de estado HTTP (ej. `201 Created`, `400 Bad Request`) y el middleware global de excepciones.
+
+- **Pruebas de Crear Usuario** ([CreateUsuarioTests.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api.Tests/Features/Usuarios/CreateUsuarioTests.cs)): Valida la creación exitosa y los flujos de error tanto vía MediatR en-proceso como vía HTTP externo.
+- **Pruebas de Obtener Usuarios** ([GetUsuariosTests.cs](file:///C:/Users/ASUS%20I7/Desktop/TestingFuncional/Api.Tests/Features/Usuarios/GetUsuariosTests.cs)): Valida la paginación correcta, ordenamiento descendente por fecha de creación, y límites de parámetros de paginación.
 
 
 
