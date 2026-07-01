@@ -8,10 +8,12 @@ var builder = WebApplication.CreateBuilder(args);
 // 1. Integración de Aspire para DbContext SQL Server
 builder.AddSqlServerDbContext<ApplicationDbContext>("bd");
 
-// 2. Registrar MediatR y el Pipeline Behavior de Validación
+// 2. Registrar MediatR y Pipeline Behaviors (Logging -> Timer -> Validación)
 builder.Services.AddMediatR(cfg =>
 {
     cfg.RegisterServicesFromAssembly(typeof(Program).Assembly);
+    cfg.AddOpenBehavior(typeof(LoggingBehavior<,>));
+    cfg.AddOpenBehavior(typeof(TimerBehavior<,>));
     cfg.AddOpenBehavior(typeof(ValidationBehavior<,>));
 });
 

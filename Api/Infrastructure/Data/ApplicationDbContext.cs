@@ -29,6 +29,9 @@ public class ApplicationDbContext : DbContext
                 .HasColumnName("Email")
                 .IsRequired()
                 .HasMaxLength(255);
+
+            // Filtro para Soft Delete
+            entity.HasQueryFilter(e => !e.IsDeleted);
         });
     }
 }
